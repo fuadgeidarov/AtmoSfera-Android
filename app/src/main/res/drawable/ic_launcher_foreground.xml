@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <!-- Glowing Sun -->
+    <path
+        android:fillColor="#FBBF24"
+        android:pathData="M62,36m-14,0a14,14 0,1 1,28 0a14,14 0,1 1,-28 0" />
+    <!-- Glass Cloud -->
+    <path
+        android:fillColor="#E0F2FE"
+        android:pathData="M34,68h40c7.7,0 14,-6.3 14,-14c0,-7.1 -5.3,-13 -12.2,-13.9C73.6,31.6 66,25 57,25c-9.8,0 -17.9,7.4 -18.9,17C30.8,43.2 25,49.4 25,57C25,63.1 29,68 34,68z" />
+    <!-- Raindrops -->
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M42,74 L39,81 A3,3 0 1,0 45,81 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M56,76 L53,83 A3,3 0 1,0 59,83 Z" />
+    <path
+        android:fillColor="#38BDF8"
+        android:pathData="M70,74 L67,81 A3,3 0 1,0 73,81 Z" />
+</vector>

@@ -1,0 +1,16 @@
+# Gradle & Android build artifacts
+.gradle/
+build/
+app/build/
+local.properties
+.idea/
+*.iml
+captures/
+.externalNativeBuild/
+.cxx/
+
+# Keep only final release APK if needed; ignore older local copies
+AtmoGlassWeather-v1.0.0.apk
+AtmoGlassWeather-v1.1.0.apk
+*.jks
+*.keystore

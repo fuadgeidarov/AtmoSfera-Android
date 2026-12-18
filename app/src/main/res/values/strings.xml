@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">АтмоСфера</string>
+    <string name="widget_name">АтмоСфера (4×2)</string>
+    <string name="widget_description">Погода, осадки, гололёд, воздух и радиационный фон (Гейгер) на главном экране</string>
+</resources>
