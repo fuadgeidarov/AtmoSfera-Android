@@ -120,17 +120,20 @@ class WeatherGlanceWidget : GlanceAppWidget() {
                                 fontWeight = FontWeight.Bold
                             )
                         )
+                        val h2sItem = snapshot.airQuality?.pollutants?.firstOrNull { it.symbol == "H₂S" && it.level >= 1 }
                         val aqiBadge = when {
+                            h2sItem != null -> "⚠️ H₂S ${String.format("%.1f", h2sItem.value)}"
                             snapshot.airQuality == null -> "AQI —"
                             snapshot.airQuality.isDustDominated -> "Газы ✓ (пыль)"
                             else -> "AQI ${snapshot.airQuality.europeanAqi}"
                         }
+                        val badgeColor = if (h2sItem != null || (snapshot.airQuality?.level ?: 0) >= 2) amberAccent else emeraldAccent
                         val radText = snapshot.radiation.gammaMicroSvPerHour?.let {
                             String.format("%.2f мкЗв/ч", it)
                         } ?: "☢️ —"
                         Text(
                             text = "$aqiBadge • $radText",
-                            style = TextStyle(color = emeraldAccent, fontSize = 11.sp)
+                            style = TextStyle(color = badgeColor, fontSize = 11.sp)
                         )
                     }
                 }

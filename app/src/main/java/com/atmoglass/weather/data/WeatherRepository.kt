@@ -16,6 +16,8 @@ import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import java.io.BufferedReader
+import java.io.InputStreamReader
 import java.net.URLEncoder
 import java.time.Duration
 import java.time.LocalDate
@@ -23,7 +25,9 @@ import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
+import java.util.zip.GZIPInputStream
 
 class WeatherPrefs(context: Context) {
     private val prefs = context.getSharedPreferences("atmoglass_prefs", Context.MODE_PRIVATE)
@@ -33,6 +37,7 @@ class WeatherPrefs(context: Context) {
         const val MAX_SAVED_CITIES = 10
 
         val DEFAULT_CITIES = listOf(
+            SavedCity("Актау", "Мангистауская обл.", "Казахстан", 43.6500, 51.1667),
             SavedCity("Курык", "Мангистауская обл.", "Казахстан", 43.1803, 51.6812),
             SavedCity("Алматы", "Алматы", "Казахстан", 43.2389, 76.8897),
             SavedCity("Астана", "Астана", "Казахстан", 51.1694, 71.4491)
@@ -175,14 +180,16 @@ class WeatherRepository {
                 coroutineScope {
                     val forecastDeferred = async { fetchOpenMeteoForecast(city.latitude, city.longitude, model) }
                     val airDeferred = async { fetchOpenMeteoAirQuality(city.latitude, city.longitude) }
+                    val kzAirDeferred = async { fetchKazHydrometAirData(city.latitude, city.longitude) }
                     val gammaDeferred = async { fetchBestGeigerReading(city.latitude, city.longitude) }
 
                     val forecastRoot = forecastDeferred.await()
                         ?: throw IllegalStateException("Не удалось получить данные прогноза погоды. Проверьте интернет.")
                     val airRoot = airDeferred.await()
+                    val kzAir = kzAirDeferred.await()
                     val gammaReading = gammaDeferred.await()
 
-                    parseSnapshot(city, model, forecastRoot, airRoot, gammaReading)
+                    parseSnapshot(city, model, forecastRoot, airRoot, kzAir, gammaReading)
                 }
             }
         }
@@ -208,6 +215,26 @@ class WeatherRepository {
         return runCatching { json.parseToJsonElement(body).jsonObject }.getOrNull()
     }
 
+    private data class KzStation(
+        val cityEn: String,
+        val lat: Double,
+        val lon: Double
+    )
+
+    private data class KzAirReading(
+        val cityEn: String,
+        val distanceKm: Double,
+        val latestDate: String?,
+        val h2s: Double? = null,
+        val nh3: Double? = null,
+        val pm25: Double? = null,
+        val pm10: Double? = null,
+        val no2: Double? = null,
+        val so2: Double? = null,
+        val o3: Double? = null,
+        val co: Double? = null
+    )
+
     private data class GammaSensorData(
         val microSvPerHour: Double,
         val distanceKm: Double,
@@ -226,6 +253,161 @@ class WeatherRepository {
         private var cachedGmcMapRaw: String? = null
         @Volatile
         private var cachedGmcMapAt: Long = 0L
+
+        @Volatile
+        private var cachedKzStations: List<KzStation>? = null
+        @Volatile
+        private var cachedKzStationsAt: Long = 0L
+
+        private val cachedDailyPollutant = ConcurrentHashMap<String, Pair<Long, Map<String, Pair<String, Double>>>>()
+    }
+
+    private fun fetchKzStations(): List<KzStation> {
+        val now = System.currentTimeMillis()
+        cachedKzStations?.let { if (now - cachedKzStationsAt < 2 * 60 * 60 * 1000L) return it }
+        val csv = fetchString("https://raw.githubusercontent.com/qazybekb/AirDatakz-OpenData/main/stations.csv")
+            ?: return emptyList()
+        val result = mutableListOf<KzStation>()
+        csv.lineSequence().drop(1).forEach { line ->
+            val parts = line.split(',')
+            if (parts.size < 12) return@forEach
+            val cityEn = parts[2].trim()
+            val country = parts[4].trim()
+            val lat = parts[5].trim().toDoubleOrNull() ?: return@forEach
+            val lon = parts[6].trim().toDoubleOrNull() ?: return@forEach
+            val operator = parts[10].trim()
+            val isActive = parts[11].trim().equals("True", ignoreCase = true)
+            if (isActive && country == "KZ" && cityEn.isNotBlank() && operator.contains("KazHydroMet", ignoreCase = true)) {
+                result.add(KzStation(cityEn, lat, lon))
+            }
+        }
+        if (result.isNotEmpty()) {
+            cachedKzStations = result
+            cachedKzStationsAt = now
+        }
+        return result
+    }
+
+    private fun fetchGzipCsvLatestByCity(folder: String, pollutantFile: String, defaultCityKey: String?): Map<String, Pair<String, Double>> {
+        val cacheKey = "$folder/$pollutantFile"
+        val now = System.currentTimeMillis()
+        cachedDailyPollutant[cacheKey]?.let { (ts, map) ->
+            if (now - ts < 60 * 60 * 1000L) return map
+        }
+
+        val url = "https://raw.githubusercontent.com/qazybekb/AirDatakz-OpenData/main/$folder/daily/$pollutantFile.csv.gz"
+        if (!url.startsWith("https://")) return emptyMap()
+
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "AtmoGlassWeather/1.3 (Android)")
+            .build()
+
+        val latestMap = HashMap<String, Pair<String, Double>>()
+        runCatching {
+            client.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) return@use
+                val stream = resp.body?.byteStream() ?: return@use
+                BufferedReader(InputStreamReader(GZIPInputStream(stream), Charsets.UTF_8)).use { reader ->
+                    val header = reader.readLine()?.split(',') ?: return@use
+                    val hasCityCol = header.size >= 3 && header[1].trim().equals("city", ignoreCase = true)
+                    var line = reader.readLine()
+                    while (line != null) {
+                        val cols = line.split(',')
+                        if (hasCityCol && cols.size >= 3) {
+                            val date = cols[0].trim()
+                            val cityKey = cols[1].trim().lowercase(Locale.US)
+                            val value = cols[2].trim().toDoubleOrNull()
+                            if (value != null && value.isFinite() && value >= 0.0) {
+                                val prev = latestMap[cityKey]
+                                if (prev == null || date >= prev.first) {
+                                    latestMap[cityKey] = date to value
+                                }
+                            }
+                        } else if (!hasCityCol && defaultCityKey != null && cols.size >= 2) {
+                            val date = cols[0].trim()
+                            val value = cols[1].trim().toDoubleOrNull()
+                            if (value != null && value.isFinite() && value >= 0.0) {
+                                val key = defaultCityKey.lowercase(Locale.US)
+                                val prev = latestMap[key]
+                                if (prev == null || date >= prev.first) {
+                                    latestMap[key] = date to value
+                                }
+                            }
+                        }
+                        line = reader.readLine()
+                    }
+                }
+            }
+        }
+
+        if (latestMap.isNotEmpty()) {
+            cachedDailyPollutant[cacheKey] = now to latestMap
+        }
+        return latestMap
+    }
+
+    private suspend fun fetchKazHydrometAirData(lat: Double, lon: Double): KzAirReading? = coroutineScope {
+        // Fast bounding box check for Kazakhstan
+        if (lat !in 40.5..55.5 || lon !in 46.5..87.5) return@coroutineScope null
+
+        val stations = fetchKzStations()
+        if (stations.isEmpty()) return@coroutineScope null
+
+        val nearest = stations
+            .map { st -> st to WeatherCalculators.haversineKm(lat, lon, st.lat, st.lon) }
+            .minByOrNull { it.second } ?: return@coroutineScope null
+
+        val (station, distKm) = nearest
+        if (distKm > 120.0) return@coroutineScope null
+
+        val cityLower = station.cityEn.lowercase(Locale.US)
+        val folder = when (cityLower) {
+            "almaty" -> "almaty"
+            "astana" -> "astana"
+            "karaganda" -> "karaganda"
+            else -> "rest_of_kz"
+        }
+        val defaultKey = if (folder == "rest_of_kz") null else cityLower
+
+        val h2sDef = async { fetchGzipCsvLatestByCity(folder, "h2s", defaultKey)[cityLower] }
+        val nh3Def = async { fetchGzipCsvLatestByCity(folder, "nh3", defaultKey)[cityLower] }
+        val pm25Def = async { fetchGzipCsvLatestByCity(folder, "pm2_5", defaultKey)[cityLower] }
+        val pm10Def = async { fetchGzipCsvLatestByCity(folder, "pm10", defaultKey)[cityLower] }
+        val no2Def = async { fetchGzipCsvLatestByCity(folder, "no2", defaultKey)[cityLower] }
+        val so2Def = async { fetchGzipCsvLatestByCity(folder, "so2", defaultKey)[cityLower] }
+        val o3Def = async { fetchGzipCsvLatestByCity(folder, "o3", defaultKey)[cityLower] }
+        val coDef = async { fetchGzipCsvLatestByCity(folder, "co", defaultKey)[cityLower] }
+
+        val minDate = runCatching { LocalDate.now().minusDays(7).toString() }.getOrDefault("2026-01-01")
+        fun fresh(pair: Pair<String, Double>?): Pair<String, Double>? =
+            pair?.takeIf { it.first >= minDate }
+
+        val h2s = fresh(h2sDef.await())
+        val nh3 = fresh(nh3Def.await())
+        val pm25 = fresh(pm25Def.await())
+        val pm10 = fresh(pm10Def.await())
+        val no2 = fresh(no2Def.await())
+        val so2 = fresh(so2Def.await())
+        val o3 = fresh(o3Def.await())
+        val co = fresh(coDef.await())
+
+        val allDates = listOfNotNull(h2s, nh3, pm25, pm10, no2, so2, o3, co).map { it.first }
+        if (allDates.isEmpty()) return@coroutineScope null
+
+        KzAirReading(
+            cityEn = station.cityEn,
+            distanceKm = distKm,
+            latestDate = allDates.maxOrNull(),
+            h2s = h2s?.second,
+            nh3 = nh3?.second,
+            pm25 = pm25?.second,
+            pm10 = pm10?.second,
+            no2 = no2?.second,
+            so2 = so2?.second,
+            o3 = o3?.second,
+            co = co?.second
+        )
     }
 
     private fun fetchBestGeigerReading(lat: Double, lon: Double): GammaSensorData? {
@@ -403,6 +585,7 @@ class WeatherRepository {
         model: WeatherModelOption,
         forecast: JsonObject,
         air: JsonObject?,
+        kzAir: KzAirReading?,
         gamma: GammaSensorData?
     ): WeatherSnapshot {
         val current = forecast["current"]?.jsonObject
@@ -548,19 +731,42 @@ class WeatherRepository {
 
         val airCurr = air?.get("current")?.jsonObject
         val currentUv = airCurr?.get("uv_index")?.jsonPrimitive?.doubleOrNull ?: (if (isDay) uvMaxToday * 0.5 else 0.0)
-        val airQualityInfo = airCurr?.let {
+        val airQualityInfo = if (airCurr != null || kzAir != null) {
+            val euAqi = (airCurr?.get("european_aqi")?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+            val usAqi = (airCurr?.get("us_aqi")?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0)
+            val pm25 = kzAir?.pm25 ?: airCurr?.let { safeDouble(it, "pm2_5", 0.0).coerceAtLeast(0.0) } ?: 0.0
+            val pm10 = kzAir?.pm10 ?: airCurr?.let { safeDouble(it, "pm10", 0.0).coerceAtLeast(0.0) } ?: 0.0
+            val no2 = kzAir?.no2 ?: airCurr?.let { safeDouble(it, "nitrogen_dioxide", 0.0).coerceAtLeast(0.0) } ?: 0.0
+            val so2 = kzAir?.so2 ?: airCurr?.let { safeDouble(it, "sulphur_dioxide", 0.0).coerceAtLeast(0.0) } ?: 0.0
+            val o3 = kzAir?.o3 ?: airCurr?.let { safeDouble(it, "ozone", 0.0).coerceAtLeast(0.0) } ?: 0.0
+            val co = kzAir?.co ?: airCurr?.let { safeDouble(it, "carbon_monoxide", 0.0).coerceAtLeast(0.0) } ?: 0.0
+            val dust = airCurr?.let { safeDouble(it, "dust", 0.0).coerceAtLeast(0.0) } ?: 0.0
+
+            val sourceLabel = if (kzAir != null) {
+                val distPart = if (kzAir.distanceKm >= 15.0) " ~${kzAir.distanceKm.toInt()} км" else ""
+                val datePart = kzAir.latestDate?.let { ", $it" } ?: ""
+                "Казгидромет (посты ${kzAir.cityEn}$distPart$datePart)"
+            } else {
+                "Open-Meteo CAMS"
+            }
+
             WeatherCalculators.buildAirQuality(
-                europeanAqi = (it["european_aqi"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
-                usAqi = (it["us_aqi"]?.jsonPrimitive?.intOrNull ?: 0).coerceAtLeast(0),
-                pm25 = safeDouble(it, "pm2_5", 0.0).coerceAtLeast(0.0),
-                pm10 = safeDouble(it, "pm10", 0.0).coerceAtLeast(0.0),
-                no2 = safeDouble(it, "nitrogen_dioxide", 0.0).coerceAtLeast(0.0),
-                so2 = safeDouble(it, "sulphur_dioxide", 0.0).coerceAtLeast(0.0),
-                o3 = safeDouble(it, "ozone", 0.0).coerceAtLeast(0.0),
-                co = safeDouble(it, "carbon_monoxide", 0.0).coerceAtLeast(0.0),
-                dust = safeDouble(it, "dust", 0.0).coerceAtLeast(0.0),
+                europeanAqi = euAqi,
+                usAqi = usAqi,
+                pm25 = pm25,
+                pm10 = pm10,
+                no2 = no2,
+                so2 = so2,
+                o3 = o3,
+                co = co,
+                dust = dust,
+                h2s = kzAir?.h2s,
+                nh3 = kzAir?.nh3,
+                sourceLabel = sourceLabel,
                 isWetOrFoggy = isWetOrFoggy
             )
+        } else {
+            null
         }
 
         val (gammaLevel, gammaStatus) = WeatherCalculators.classifyGamma(gamma?.microSvPerHour)

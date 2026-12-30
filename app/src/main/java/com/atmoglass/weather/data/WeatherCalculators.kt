@@ -172,14 +172,29 @@ object WeatherCalculators {
         o3: Double,
         co: Double,
         dust: Double,
+        h2s: Double? = null,
+        nh3: Double? = null,
+        sourceLabel: String = "Open-Meteo CAMS",
         isWetOrFoggy: Boolean = false
     ): AirQualityInfo {
         fun classify(value: Double, good: Double, mod: Double, high: Double): Pair<Int, String> = when {
             value <= good -> 0 to "Норма"
-            value <= mod -> 1 to "Умеренно"
-            value <= high -> 2 to "Повышено"
+            value <= mod -> 1 to "Повышено"
+            value <= high -> 2 to "Высокий"
             else -> 3 to "Опасно"
         }
+
+        // Strict AirKZ / Kazakhstan MPC scale for H2S (MPC max single = 8.0 ug/m3):
+        // 0..1.9 => Green (Норма), 2.0..3.9 => Yellow (Повышен), 4.0..7.9 => Orange (Высокий), >= 8.0 => Red (Превышение ПДК)
+        val h2sPair: Pair<Int, String>? = h2s?.let { v ->
+            when {
+                v < 2.0 -> 0 to "Норма"
+                v < 4.0 -> 1 to "Повышен"
+                v < 8.0 -> 2 to "Высокий"
+                else -> 3 to "Превышение ПДК"
+            }
+        }
+        val nh3Pair: Pair<Int, String>? = nh3?.let { classify(it, 40.0, 100.0, 200.0) }
 
         val (pm25L, pm25S) = classify(pm25, 15.0, 25.0, 50.0)
         val (pm10L, pm10S) = classify(pm10, 45.0, 75.0, 120.0)
@@ -189,138 +204,211 @@ object WeatherCalculators {
         val (coL, coS) = classify(co, 4000.0, 7000.0, 10000.0)
         val (dustL, dustS) = classify(dust, 30.0, 80.0, 150.0)
 
-        // Separate chemical gases from natural mineral/steppe dust
-        val maxGasLevel = maxOf(no2L, so2L, o3L, coL)
-        val gasesSafe = maxGasLevel == 0
-        val isDustDominated = gasesSafe && dust >= 45.0 && (pm10 >= 50.0 || europeanAqi >= 50)
+        val h2sL = h2sPair?.first ?: 0
+        val nh3L = nh3Pair?.first ?: 0
 
-        val gasesSummary = when (maxGasLevel) {
-            0 -> "Химические газы (NO₂, SO₂, O₃, CO) в норме ✓"
-            1 -> "Небольшое повышение газовых примесей"
-            else -> "Зафиксировано повышение газовых загрязнителей"
+        val maxGasLevel = maxOf(h2sL, nh3L, no2L, so2L, o3L, coL)
+        val maxPmLevel = maxOf(pm25L, pm10L)
+        val gasesSafe = maxGasLevel == 0
+        val isDustDominated = gasesSafe && dust >= 45.0 && (pm10 >= 50.0 || europeanAqi >= 50) && pm25 < 35.0
+
+        val elevatedGases = mutableListOf<String>()
+        if (h2s != null && h2sL > 0) {
+            val ratio = h2s / 8.0
+            elevatedGases.add("H₂S ${String.format("%.1f", h2s)} мкг/м³ (${String.format("%.2f", ratio)} ПДК)")
+        }
+        if (no2L > 0) elevatedGases.add("NO₂ ${String.format("%.1f", no2)}")
+        if (so2L > 0) elevatedGases.add("SO₂ ${String.format("%.1f", so2)}")
+        if (o3L > 0) elevatedGases.add("O₃ ${String.format("%.1f", o3)}")
+        if (coL > 0) elevatedGases.add("CO ${String.format("%.0f", co)}")
+        if (nh3 != null && nh3L > 0) elevatedGases.add("NH₃ ${String.format("%.1f", nh3)}")
+
+        val gasesSummary = when {
+            maxGasLevel == 0 -> "Химические газы (H₂S, NO₂, SO₂, O₃, CO) в норме ✓"
+            elevatedGases.isNotEmpty() -> "⚠️ Повышены газы: ${elevatedGases.joinToString(", ")}"
+            else -> "⚠️ Зафиксировано повышение газовых примесей"
         }
 
-        val (level, category, advice) = when {
-            // If gases are clean and elevated AQI comes purely from CAMS steppe dust model:
-            isDustDominated && isWetOrFoggy -> Triple(
-                1,
-                "Степная пыль (модель)",
-                "Химические газы (NO₂, SO₂, CO, O₃) в норме. Индекс AQI повышен из-за модельного прогноза природной пыли (CAMS), но при дожде/тумане пыль оседает."
-            )
-            isDustDominated -> Triple(
-                if (europeanAqi > 80) 2 else 1,
-                "Природная пыль",
-                "Химические газы (NO₂, SO₂, CO, O₃) в норме. Повышение AQI вызвано природной степной/минеральной пылью (модель CAMS), а не выбросами химикатов."
-            )
-            europeanAqi <= 20 -> Triple(0, "Отличное", "Воздух чистый. Идеально для прогулок и спорта на улице.")
-            europeanAqi <= 40 -> Triple(0, "Хорошее", "Качество воздуха хорошее, рисков для здоровья нет.")
-            europeanAqi <= 60 -> Triple(1, "Умеренное", "Приемлемо для большинства людей; чувствительным группам лучше ограничить долгие нагрузки.")
-            europeanAqi <= 80 -> Triple(2, "Загрязнённый", "Рекомендуется сократить интенсивные нагрузки на улице и проветривать через фильтр.")
-            europeanAqi <= 100 -> Triple(3, "Плохое", "Неблагоприятно для дыхательных путей. Рекомендуется очиститель воздуха дома.")
-            else -> Triple(3, "Очень плохое", "Высокий уровень загрязнения воздуха! Ограничьте пребывание на улице.")
+        val aqiBaseLevel = when {
+            europeanAqi <= 25 -> 0
+            europeanAqi <= 50 -> 1
+            europeanAqi <= 80 -> 2
+            else -> 3
+        }
+
+        // Overall level MUST reflect the worst real gas or particle hazard (never green if H2S or PM2.5 is elevated!)
+        val overallLevel = when {
+            maxGasLevel > 0 -> maxOf(maxGasLevel, aqiBaseLevel, maxPmLevel)
+            isDustDominated && isWetOrFoggy -> maxOf(1, pm25L)
+            isDustDominated -> maxOf(if (europeanAqi > 80) 2 else 1, pm25L)
+            else -> maxOf(aqiBaseLevel, maxPmLevel)
+        }
+
+        val (category, advice) = when {
+            h2s != null && h2sL >= 2 -> {
+                val ratio = h2s / 8.0
+                val cat = if (h2sL >= 3) "Превышение ПДК (H₂S)" else "Высокий уровень (H₂S)"
+                cat to "Зафиксирован высокий уровень сероводорода (${String.format("%.1f", h2s)} мкг/м³, ${String.format("%.2f", ratio)} ПДК). Закройте окна и ограничьте прогулки."
+            }
+            h2s != null && h2sL == 1 -> {
+                val ratio = h2s / 8.0
+                "Повышен (H₂S)" to "Повышенный уровень сероводорода (${String.format("%.1f", h2s)} мкг/м³, ${String.format("%.2f", ratio)} ПДК). Чувствительным людям лучше ограничить нагрузки на улице."
+            }
+            maxGasLevel >= 2 -> "Высокое загрязнение" to "Превышены безопасные концентрации химических газов. Избегайте длительного пребывания на улице."
+            isDustDominated && isWetOrFoggy -> "Степная пыль (модель)" to "Химические газы в норме. Повышение индекса вызвано модельным прогнозом степной пыли (CAMS), при дожде/тумане пыль оседает."
+            isDustDominated -> "Природная пыль" to "Химические газы в норме. Повышение индекса вызвано природной степной пылью, а не химическими выбросами."
+            overallLevel == 0 -> "Хорошее" to "Воздух чистый, все измеряемые показатели в пределах нормы."
+            overallLevel == 1 -> "Умеренное" to "Есть умеренное повышение частиц или газов. Чувствительным группам стоит сократить долгие нагрузки на улице."
+            overallLevel == 2 -> "Загрязнённый" to "Повышенный уровень загрязнения воздуха. Рекомендуется сократить активность на улице и использовать очиститель дома."
+            else -> "Опасное" to "Высокий уровень загрязнения воздуха! Закройте окна и ограничьте выход на улицу."
         }
 
         val pm25Desc = if (isDustDominated) {
-            "Мелкие частицы ≤ 2.5 мкм. В данном регионе сейчас в основном связаны с природной пылью, а не с химическими выбросами."
+            "Мелкие частицы ≤ 2.5 мкм. В данном регионе сейчас в основном связаны с природной пылью."
         } else {
-            "Мелкодисперсные частицы от ТЭЦ, печного отопления, выхлопов и пыли. Проникают глубоко в лёгкие."
+            "Мелкодисперсные частицы от ТЭЦ, отопления, выхлопов и пыли. Проникают глубоко в лёгкие."
         }
 
         val pm10Desc = if (isDustDominated) {
-            "Крупная взвешенная пыль (≤ 10 мкм) — преимущественно природная степная/песчаная пыль по модели CAMS. При дожде и тумане быстро прибивается к земле."
+            "Крупная взвешенная пыль (≤ 10 мкм) — преимущественно природная степная пыль. При дожде и тумане оседает."
         } else {
-            "Дорожная, строительная и природная пыль, пыльца. Раздражает слизистые глаз, носа и верхних дыхательных путей."
+            "Дорожная, строительная и природная пыль. Раздражает слизистые глаз, носа и дыхательных путей."
         }
 
-        val pollutants = listOf(
-            PollutantItem(
-                symbol = "NO₂",
-                name = "Диоксид азота (хим. газ)",
-                value = no2,
-                unit = "мкг/м³",
-                whoLimit = "Норма ВОЗ: ≤ 25 мкг/м³",
-                level = no2L,
-                statusText = no2S,
-                description = "Газ от автотранспорта и сжигания топлива. Вызывает раздражение дыхательных путей.",
-                isGas = true
-            ),
-            PollutantItem(
-                symbol = "SO₂",
-                name = "Диоксид серы (хим. газ)",
-                value = so2,
-                unit = "мкг/м³",
-                whoLimit = "Норма ВОЗ: ≤ 40 мкг/м³",
-                level = so2L,
-                statusText = so2S,
-                description = "Выделяется при сжигании угля, мазута и на промпредприятиях.",
-                isGas = true
-            ),
-            PollutantItem(
-                symbol = "O₃",
-                name = "Приземный озон (газ)",
-                value = o3,
-                unit = "мкг/м³",
-                whoLimit = "Норма ВОЗ: ≤ 100 мкг/м³",
-                level = o3L,
-                statusText = o3S,
-                description = "Образуется под действием солнца. В высоких концентрациях снижает функцию лёгких.",
-                isGas = true
-            ),
-            PollutantItem(
-                symbol = "CO",
-                name = "Угарный газ (хим. газ)",
-                value = co,
-                unit = "мкг/м³",
-                whoLimit = "Норма ВОЗ: ≤ 4000 мкг/м³",
-                level = coL,
-                statusText = coS,
-                description = "Продукт неполного сгорания топлива. Снижает перенос кислорода в крови.",
-                isGas = true
-            ),
-            PollutantItem(
-                symbol = "PM2.5",
-                name = "Мелкая пыль (≤ 2.5 мкм)",
-                value = pm25,
-                unit = "мкг/м³",
-                whoLimit = "Норма ВОЗ: ≤ 15 мкг/м³",
-                level = pm25L,
-                statusText = pm25S,
-                description = pm25Desc,
-                isGas = false
-            ),
-            PollutantItem(
-                symbol = "PM10",
-                name = "Крупная пыль (≤ 10 мкм)",
-                value = pm10,
-                unit = "мкг/м³",
-                whoLimit = "Норма ВОЗ: ≤ 45 мкг/м³",
-                level = pm10L,
-                statusText = pm10S,
-                description = pm10Desc,
-                isGas = false
-            ),
-            PollutantItem(
-                symbol = "Dust",
-                name = "Природная степная пыль",
-                value = dust,
-                unit = "мкг/м³",
-                whoLimit = "Комфорт: ≤ 30 мкг/м³",
-                level = dustL,
-                statusText = if (isWetOrFoggy && dustL >= 2) "Модель (при дожде ниже)" else dustS,
-                description = "Природная минеральная пыль (прогноз модели CAMS с сеткой ~40 км). Не является химическим загрязнением; при осадках и высокой влажности быстро оседает.",
-                isGas = false
+        val pollutants = mutableListOf<PollutantItem>()
+
+        if (h2s != null && h2sPair != null) {
+            pollutants.add(
+                PollutantItem(
+                    symbol = "H₂S",
+                    name = "Сероводород (хим. газ)",
+                    value = h2s,
+                    unit = "мкг/м³",
+                    whoLimit = "ПДК м.р. РК: 8 мкг/м³ (шкала AirKZ)",
+                    mpcRatio = h2s / 8.0,
+                    level = h2sPair.first,
+                    statusText = h2sPair.second,
+                    description = "Токсичный газ с запахом тухлых яиц от нефтегазовой промышленности, канализации и ТЭЦ. Раздражает глаза и дыхательные пути, вызывает головную боль.",
+                    isGas = true
+                )
+            )
+        }
+
+        pollutants.addAll(
+            listOf(
+                PollutantItem(
+                    symbol = "NO₂",
+                    name = "Диоксид азота (хим. газ)",
+                    value = no2,
+                    unit = "мкг/м³",
+                    whoLimit = "Норма ВОЗ: ≤ 25 мкг/м³ (ПДК РК: 200)",
+                    mpcRatio = no2 / 200.0,
+                    level = no2L,
+                    statusText = no2S,
+                    description = "Газ от автотранспорта и сжигания топлива. Вызывает раздражение дыхательных путей.",
+                    isGas = true
+                ),
+                PollutantItem(
+                    symbol = "SO₂",
+                    name = "Диоксид серы (хим. газ)",
+                    value = so2,
+                    unit = "мкг/м³",
+                    whoLimit = "Норма ВОЗ: ≤ 40 мкг/м³ (ПДК РК: 500)",
+                    mpcRatio = so2 / 500.0,
+                    level = so2L,
+                    statusText = so2S,
+                    description = "Выделяется при сжигании угля, мазута и на промпредприятиях.",
+                    isGas = true
+                ),
+                PollutantItem(
+                    symbol = "PM2.5",
+                    name = "Мелкая пыль (≤ 2.5 мкм)",
+                    value = pm25,
+                    unit = "мкг/м³",
+                    whoLimit = "Норма ВОЗ: ≤ 15 мкг/м³ (ПДК РК: 35)",
+                    mpcRatio = pm25 / 35.0,
+                    level = pm25L,
+                    statusText = pm25S,
+                    description = pm25Desc,
+                    isGas = false
+                ),
+                PollutantItem(
+                    symbol = "PM10",
+                    name = "Крупная пыль (≤ 10 мкм)",
+                    value = pm10,
+                    unit = "мкг/м³",
+                    whoLimit = "Норма ВОЗ: ≤ 45 мкг/м³ (ПДК РК: 60)",
+                    mpcRatio = pm10 / 60.0,
+                    level = pm10L,
+                    statusText = pm10S,
+                    description = pm10Desc,
+                    isGas = false
+                ),
+                PollutantItem(
+                    symbol = "O₃",
+                    name = "Приземный озон (газ)",
+                    value = o3,
+                    unit = "мкг/м³",
+                    whoLimit = "Норма ВОЗ: ≤ 100 мкг/м³ (ПДК РК: 160)",
+                    mpcRatio = o3 / 160.0,
+                    level = o3L,
+                    statusText = o3S,
+                    description = "Образуется под действием солнца. В высоких концентрациях снижает функцию лёгких.",
+                    isGas = true
+                ),
+                PollutantItem(
+                    symbol = "CO",
+                    name = "Угарный газ (хим. газ)",
+                    value = co,
+                    unit = "мкг/м³",
+                    whoLimit = "Норма ВОЗ: ≤ 4000 мкг/м³ (ПДК РК: 5000)",
+                    mpcRatio = co / 5000.0,
+                    level = coL,
+                    statusText = coS,
+                    description = "Продукт неполного сгорания топлива. Снижает перенос кислорода в крови.",
+                    isGas = true
+                ),
+                PollutantItem(
+                    symbol = "Dust",
+                    name = "Природная степная пыль",
+                    value = dust,
+                    unit = "мкг/м³",
+                    whoLimit = "Комфорт: ≤ 30 мкг/м³",
+                    level = dustL,
+                    statusText = if (isWetOrFoggy && dustL >= 2) "Модель (при дожде ниже)" else dustS,
+                    description = "Природная минеральная пыль (прогноз модели CAMS с сеткой ~40 км). Не является химическим загрязнением; при осадках и высокой влажности быстро оседает.",
+                    isGas = false
+                )
             )
         )
+
+        if (nh3 != null && nh3Pair != null) {
+            pollutants.add(
+                PollutantItem(
+                    symbol = "NH₃",
+                    name = "Аммиак (хим. газ)",
+                    value = nh3,
+                    unit = "мкг/м³",
+                    whoLimit = "ПДК м.р. РК: 200 мкг/м³",
+                    mpcRatio = nh3 / 200.0,
+                    level = nh3Pair.first,
+                    statusText = nh3Pair.second,
+                    description = "Промышленный газ с резким запахом (производство удобрений, сточные воды). Раздражает слизистые.",
+                    isGas = true
+                )
+            )
+        }
 
         return AirQualityInfo(
             europeanAqi = europeanAqi,
             usAqi = usAqi,
-            level = level,
+            level = overallLevel,
             category = category,
             advice = advice,
             gasesSafe = gasesSafe,
             isDustDominated = isDustDominated,
             gasesSummary = gasesSummary,
+            sourceLabel = sourceLabel,
             pollutants = pollutants
         )
     }

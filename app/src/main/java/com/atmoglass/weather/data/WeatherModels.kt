@@ -59,6 +59,7 @@ data class PollutantItem(
     val value: Double,
     val unit: String,
     val whoLimit: String,
+    val mpcRatio: Double? = null,
     val level: Int, // 0 = good, 1 = moderate, 2 = high, 3 = hazardous
     val statusText: String,
     val description: String,
@@ -75,6 +76,7 @@ data class AirQualityInfo(
     val gasesSafe: Boolean = true,
     val isDustDominated: Boolean = false,
     val gasesSummary: String = "Химические газы в норме",
+    val sourceLabel: String = "Open-Meteo CAMS",
     val pollutants: List<PollutantItem>
 )
 

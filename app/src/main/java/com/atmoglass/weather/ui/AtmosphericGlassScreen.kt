@@ -330,7 +330,7 @@ private fun CityWeatherPage(
                     )
                     Spacer(Modifier.height(2.dp))
                     Text(
-                        text = "Модель: ${snapshot.modelLabel} • Воздух: CAMS • Гейгер: Safecast / GMCMap",
+                        text = "Модель: ${snapshot.modelLabel} • Воздух: Казгидромет / CAMS • Гейгер: Safecast / GMCMap",
                         color = TextSecondary.copy(alpha = 0.65f),
                         fontSize = 10.sp
                     )
@@ -687,9 +687,14 @@ private fun UvAndSolarCard(rad: RadiationInfo) {
 @Composable
 private fun AirQualityCard(airQuality: AirQualityInfo, onDetailsClick: () -> Unit) {
     val accent = levelColor(airQuality.level)
-    val gasAccent = if (airQuality.gasesSafe) AccentEmerald else AccentOrange
+    val maxGasLevel = airQuality.pollutants.filter { it.isGas }.maxOfOrNull { it.level } ?: 0
+    val gasAccent = if (airQuality.gasesSafe) AccentEmerald else levelColor(maxGasLevel)
 
-    GlassCard(modifier = Modifier.fillMaxWidth(), onClick = onDetailsClick) {
+    GlassCard(
+        modifier = Modifier.fillMaxWidth(),
+        borderColor = if (airQuality.level >= 2) accent.copy(alpha = 0.45f) else GlassBorder,
+        onClick = onDetailsClick
+    ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
@@ -721,6 +726,13 @@ private fun AirQualityCard(airQuality: AirQualityInfo, onDetailsClick: () -> Uni
                         overflow = TextOverflow.Ellipsis
                     )
                 }
+                Text(
+                    text = airQuality.sourceLabel,
+                    color = TextSecondary.copy(alpha = 0.8f),
+                    fontSize = 10.sp,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
             }
             Surface(
                 color = accent.copy(alpha = 0.18f),
@@ -742,7 +754,7 @@ private fun AirQualityCard(airQuality: AirQualityInfo, onDetailsClick: () -> Uni
         Surface(
             color = gasAccent.copy(alpha = 0.14f),
             shape = RoundedCornerShape(10.dp),
-            border = BorderStroke(1.dp, gasAccent.copy(alpha = 0.32f))
+            border = BorderStroke(1.dp, gasAccent.copy(alpha = 0.35f))
         ) {
             Text(
                 text = airQuality.gasesSummary,
@@ -770,8 +782,8 @@ private fun AirQualityCard(airQuality: AirQualityInfo, onDetailsClick: () -> Uni
                             modifier = Modifier
                                 .weight(1f)
                                 .clip(RoundedCornerShape(12.dp))
-                                .background(Color.Black.copy(alpha = 0.22f))
-                                .border(1.dp, pColor.copy(alpha = 0.25f), RoundedCornerShape(12.dp))
+                                .background(if (p.level >= 2) pColor.copy(alpha = 0.12f) else Color.Black.copy(alpha = 0.22f))
+                                .border(1.dp, pColor.copy(alpha = if (p.level >= 1) 0.5f else 0.25f), RoundedCornerShape(12.dp))
                                 .padding(8.dp)
                         ) {
                             Row(
@@ -789,11 +801,16 @@ private fun AirQualityCard(airQuality: AirQualityInfo, onDetailsClick: () -> Uni
                             Spacer(Modifier.height(2.dp))
                             Text(
                                 text = String.format("%.1f", p.value),
-                                color = TextPrimary,
+                                color = if (p.level >= 1) pColor else TextPrimary,
                                 fontSize = 14.sp,
                                 fontWeight = FontWeight.Bold
                             )
-                            Text(p.unit, color = TextSecondary.copy(alpha = 0.75f), fontSize = 9.sp)
+                            val subUnit = if (p.symbol == "H₂S" && p.mpcRatio != null) {
+                                "${String.format("%.2f", p.mpcRatio)} ПДК"
+                            } else {
+                                p.unit
+                            }
+                            Text(subUnit, color = if (p.level >= 1) pColor.copy(alpha = 0.9f) else TextSecondary.copy(alpha = 0.75f), fontSize = 9.sp)
                         }
                     }
                 }
@@ -1111,9 +1128,14 @@ private fun PollutantsDetailSheetContent(
             Column(modifier = Modifier.weight(1f)) {
                 Text("Подробный состав воздуха", fontSize = 18.sp, fontWeight = FontWeight.Bold, color = TextPrimary)
                 Text(
-                    text = "Евро AQI: ${airQuality.europeanAqi} • US AQI: ${airQuality.usAqi} (${airQuality.category})",
+                    text = "Евро AQI: ${airQuality.europeanAqi} • ${airQuality.category}",
                     color = levelColor(airQuality.level),
                     fontSize = 13.sp
+                )
+                Text(
+                    text = "Источник: ${airQuality.sourceLabel}",
+                    color = TextSecondary,
+                    fontSize = 11.sp
                 )
             }
             IconButton(onClick = onClose) {
@@ -1149,7 +1171,8 @@ private fun PollutantsDetailSheetContent(
                                 fontSize = 15.sp,
                                 fontWeight = FontWeight.Bold
                             )
-                            Text(p.statusText, color = pColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
+                            val mpcLabel = p.mpcRatio?.let { " • ${String.format("%.2f", it)} ПДК" } ?: ""
+                            Text(p.statusText + mpcLabel, color = pColor, fontSize = 11.sp, fontWeight = FontWeight.SemiBold)
                         }
                     }
                     Spacer(Modifier.height(6.dp))
